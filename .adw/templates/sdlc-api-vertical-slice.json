@@ -1,0 +1,675 @@
+{
+  "id": "sdlc-api-vertical-slice",
+  "name": "SDLC API Vertical Slice",
+  "description": "Reads a ticket, implements it with the webapp-vertical-slice skill, runs a deterministic pre-gate (build + NetArchTest + unit tests) with a fix loop, then runs the dual-axis consulting-code-review skill (Standards + Spec, confidence-scored, severity-classified) with a bounded remediation loop, and finally commits and opens a PR.",
+  "category": "SDLC",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "start",
+      "label": "Start",
+      "description": "Collects the ticket and prepares the isolated workspace.",
+      "position": {
+        "x": 430.0,
+        "y": 0.0
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "worktree_path",
+          "type": "directory",
+          "description": "Workspace path",
+          "options": [],
+          "expression": ""
+        },
+        {
+          "name": "branch_name",
+          "type": "string",
+          "description": "Branch name",
+          "options": [],
+          "expression": ""
+        },
+        {
+          "name": "base_commit",
+          "type": "string",
+          "description": "Base commit SHA",
+          "options": [],
+          "expression": ""
+        },
+        {
+          "name": "base_branch",
+          "type": "string",
+          "description": "Base branch",
+          "options": [],
+          "expression": ""
+        },
+        {
+          "name": "workspace_mode",
+          "type": "enum",
+          "description": "Workspace mode",
+          "options": [
+            "worktree",
+            "project"
+          ],
+          "expression": ""
+        }
+      ],
+      "on_failure": "abort",
+      "max_visits": 1,
+      "breakpoint": false,
+      "type": "start",
+      "config": {
+        "inputs": [
+          {
+            "name": "ticket",
+            "type": "content_source",
+            "description": "The ticket to implement and review (ADO work item, file, or inline text). Exposes {{start.ticket_file}}, {{start.ticket_title}}, {{start.ticket_body}}.",
+            "options": [],
+            "label": "Ticket",
+            "required": true,
+            "default": null,
+            "expression": "",
+            "sources": [
+              "az_devops",
+              "github",
+              "text",
+              "file"
+            ]
+          },
+          {
+            "name": "standards_ref",
+            "type": "string",
+            "description": "Standards source passed to the consulting-code-review skill: a skill name, prompt, or command. Combined with repo docs (CLAUDE.md, AGENTS.md, ...).",
+            "options": [],
+            "label": "Standards",
+            "required": false,
+            "default": "webapp-vertical-slice",
+            "expression": "",
+            "sources": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "implement",
+      "label": "Implement ticket",
+      "description": "Runs the webapp-vertical-slice skill to implement the ticket in feature-folder / vertical-slice style. Model is the launch-time default (choose Opus or Sonnet at launch).",
+      "position": {
+        "x": 430.0,
+        "y": 170.0
+      },
+      "inputs": [
+        {
+          "name": "ticket_file",
+          "type": "file",
+          "description": "Resolved ticket document.",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.ticket_file}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "abort",
+      "max_visits": 1,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "skill",
+        "command": "",
+        "skill": "webapp-vertical-slice",
+        "prompt": "",
+        "args": "Implement the ticket described in {{ticket_file}}. Follow the vertical-slice conventions exactly. Target framework net9.0 for every project (the ticket says net10.0, but this environment only has the .NET 9 SDK) and add a global.json at the repo root pinning the SDK to a 9.0.x version with rollForward latestFeature, so `dotnet restore`, `dotnet build`, and `dotnet test` all succeed at the repo root.",
+        "model_override": null,
+        "idle_timeout_seconds": 1800.0,
+        "retry": {
+          "enabled": false,
+          "max_attempts": 1,
+          "delay_seconds": 0.0
+        }
+      }
+    },
+    {
+      "id": "pre_gate",
+      "label": "Pre-gate (build + arch + tests)",
+      "description": "Deterministic gate before spending review tokens: dotnet build, NetArchTest boundary tests, and unit tests. Emits pre_gate_passed and a summary.",
+      "position": {
+        "x": 430.0,
+        "y": 340.0
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "pre_gate_passed",
+          "type": "boolean",
+          "description": "True when build, architecture, and unit tests all pass.",
+          "options": [],
+          "expression": ""
+        },
+        {
+          "name": "pre_gate_summary",
+          "type": "text",
+          "description": "Human-readable summary of the gate result.",
+          "options": [],
+          "expression": ""
+        }
+      ],
+      "on_failure": "continue",
+      "max_visits": 4,
+      "breakpoint": false,
+      "type": "script",
+      "config": {
+        "source": "import subprocess\nfrom pathlib import Path\n\nroot = Path(shared.worktree.worktree_path) if shared.worktree else Path.cwd()\ncwd = str(root)\n\n\ndef _run(cmd):\n    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding=\"utf-8\", errors=\"replace\")\n    return proc.returncode == 0\n\n\nhas_solution = any(root.rglob(\"*.sln\")) or any(root.rglob(\"*.csproj\"))\n\nif not has_solution:\n    result = {\n        \"pre_gate_passed\": False,\n        \"pre_gate_summary\": \"no .sln/.csproj found under the repo root — the implement step did not scaffold a .NET solution to build\",\n    }\nelse:\n    # Serialize restore to a single MSBuild node (-m:1). Works around an intermittent\n    # NuGet race (reentrant ConcurrentDictionary.GetOrAdd in NuGetEnvironment's\n    # folder-path cache) that throws \"Value cannot be null. (Parameter 'path1')\"\n    # during parallel multi-node solution restore on a cold cache. Build and test reuse it.\n    restore_ok = _run([\"dotnet\", \"restore\", \"-m:1\"])\n    build_ok = _run([\"dotnet\", \"build\", \"--no-restore\", \"--nologo\", \"-clp:ErrorsOnly\"]) if restore_ok else False\n    test_ok = _run([\"dotnet\", \"test\", \"--no-restore\", \"--nologo\"]) if build_ok else False\n\n    passed = restore_ok and build_ok and test_ok\n    result = {\n        \"pre_gate_passed\": passed,\n        \"pre_gate_summary\": \"restore=%s build=%s tests=%s\" % (restore_ok, build_ok if restore_ok else \"skipped\", test_ok if build_ok else \"skipped\"),\n    }\n",
+        "language": "python",
+        "parse_stdout": false,
+        "timeout_seconds": 1800.0,
+        "retry": {
+          "enabled": false,
+          "max_attempts": 1,
+          "delay_seconds": 0.0
+        }
+      }
+    },
+    {
+      "id": "pre_gate_check",
+      "label": "Pre-gate passed?",
+      "description": "Routes to review when build/arch/tests pass; otherwise routes to the pre-gate fix loop.",
+      "position": {
+        "x": 432.0,
+        "y": 484.0
+      },
+      "inputs": [
+        {
+          "name": "pre_gate_passed",
+          "type": "boolean",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": null,
+          "expression": "{{pre_gate.pre_gate_passed}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "abort",
+      "max_visits": 10,
+      "breakpoint": false,
+      "type": "branch",
+      "config": {
+        "paths": [
+          {
+            "name": "pass",
+            "label": "Passed",
+            "conditions": [
+              {
+                "input": "pre_gate_passed",
+                "op": "==",
+                "value": "True"
+              }
+            ],
+            "match": "all",
+            "default": false
+          },
+          {
+            "name": "fail",
+            "label": "Failed",
+            "conditions": [],
+            "match": "all",
+            "default": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "fix_pre_gate",
+      "label": "Fix build/test failures",
+      "description": "Fixes the compile/architecture/unit-test failures reported by the pre-gate, then loops back to re-run the pre-gate.",
+      "position": {
+        "x": 100.0,
+        "y": 510.0
+      },
+      "inputs": [
+        {
+          "name": "pre_gate_summary",
+          "type": "text",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": "",
+          "expression": "{{pre_gate.pre_gate_summary}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "abort",
+      "max_visits": 4,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "prompt",
+        "command": "",
+        "skill": "",
+        "prompt": "The pre-gate failed: {{pre_gate_summary}}. Run `dotnet build` and `dotnet test` to reproduce, then fix the compile errors, NetArchTest boundary violations, and failing unit tests in the current worktree. Do not weaken or delete tests to make them pass. Keep changes within the slice being implemented.",
+        "args": "",
+        "model_override": null,
+        "idle_timeout_seconds": 1800.0,
+        "retry": {
+          "enabled": false,
+          "max_attempts": 1,
+          "delay_seconds": 0.0
+        }
+      }
+    },
+    {
+      "id": "review",
+      "label": "Dual-axis code review",
+      "description": "Runs the consulting-code-review skill: Standards axis (vertical-slice + smells) and Spec axis (the ticket), confidence-scored and severity-classified. Pinned to Opus. Reports has_blocking.",
+      "position": {
+        "x": 430.0,
+        "y": 680.0
+      },
+      "inputs": [
+        {
+          "name": "ticket_file",
+          "type": "file",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.ticket_file}}",
+          "sources": []
+        },
+        {
+          "name": "standards_ref",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": "webapp-vertical-slice",
+          "expression": "{{start.standards_ref}}",
+          "sources": []
+        },
+        {
+          "name": "base_branch",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": "main",
+          "expression": "{{start.base_branch}}",
+          "sources": []
+        }
+      ],
+      "outputs": [
+        {
+          "name": "has_blocking",
+          "type": "boolean",
+          "description": "True if any surviving finding on either axis was classified as blocking.",
+          "options": [],
+          "expression": ""
+        },
+        {
+          "name": "blocking_count",
+          "type": "integer",
+          "description": "Count of blocking findings.",
+          "options": [],
+          "expression": ""
+        },
+        {
+          "name": "results_file",
+          "type": "file",
+          "description": "Path to the written per-axis review report.",
+          "options": [],
+          "expression": ""
+        }
+      ],
+      "on_failure": "abort",
+      "max_visits": 4,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "skill",
+        "command": "",
+        "skill": "consulting-code-review",
+        "prompt": "",
+        "args": "--fixed-point {{base_branch}} --spec-file {{ticket_file}} --standards {{standards_ref}}",
+        "model_override": {
+          "runtime": "claude",
+          "model": "claude-opus-4-8",
+          "effort": null
+        },
+        "idle_timeout_seconds": 1800.0,
+        "retry": {
+          "enabled": false,
+          "max_attempts": 1,
+          "delay_seconds": 0.0
+        }
+      }
+    },
+    {
+      "id": "review_check",
+      "label": "Any blocking findings?",
+      "description": "Routes to commit when the review has no blocking findings; otherwise routes to the remediation loop.",
+      "position": {
+        "x": 430.0,
+        "y": 850.0
+      },
+      "inputs": [
+        {
+          "name": "has_blocking",
+          "type": "boolean",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": null,
+          "expression": "{{review.has_blocking}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "abort",
+      "max_visits": 10,
+      "breakpoint": false,
+      "type": "branch",
+      "config": {
+        "paths": [
+          {
+            "name": "clean",
+            "label": "No blockers",
+            "conditions": [
+              {
+                "input": "has_blocking",
+                "op": "==",
+                "value": "False"
+              }
+            ],
+            "match": "all",
+            "default": false
+          },
+          {
+            "name": "blocked",
+            "label": "Has blockers",
+            "conditions": [],
+            "match": "all",
+            "default": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "fix_review",
+      "label": "Remediate blocking findings",
+      "description": "Fixes the blocking findings from the review report, then loops back to re-review.",
+      "position": {
+        "x": 100.0,
+        "y": 850.0
+      },
+      "inputs": [
+        {
+          "name": "results_file",
+          "type": "file",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{review.results_file}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "abort",
+      "max_visits": 3,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "prompt",
+        "command": "",
+        "skill": "",
+        "prompt": "Read the code review report at {{results_file}}. Fix ONLY the findings marked [BLOCKING] on either the Standards or Spec axis. Leave judgement-call findings for the human reviewer. Do not introduce scope beyond the ticket. After fixing, ensure the code still builds and tests pass.",
+        "args": "",
+        "model_override": null,
+        "idle_timeout_seconds": 1800.0,
+        "retry": {
+          "enabled": false,
+          "max_attempts": 1,
+          "delay_seconds": 0.0
+        }
+      }
+    },
+    {
+      "id": "commit",
+      "label": "Commit",
+      "description": "Generates a commit message from the staged diff and creates the commit.",
+      "position": {
+        "x": 430.0,
+        "y": 1020.0
+      },
+      "inputs": [],
+      "outputs": [],
+      "on_failure": "abort",
+      "max_visits": 1,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "command",
+        "command": "commit",
+        "skill": "",
+        "prompt": "",
+        "args": "",
+        "model_override": null,
+        "idle_timeout_seconds": null,
+        "retry": {
+          "enabled": false,
+          "max_attempts": 1,
+          "delay_seconds": 0.0
+        }
+      }
+    },
+    {
+      "id": "pr",
+      "label": "Create pull request",
+      "description": "Pushes the branch and opens a PR on the detected provider, attaching the review report.",
+      "position": {
+        "x": 430.0,
+        "y": 1190.0
+      },
+      "inputs": [
+        {
+          "name": "source_branch",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": null,
+          "expression": "{{start.branch_name}}",
+          "sources": []
+        },
+        {
+          "name": "target_branch",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": null,
+          "expression": "{{start.base_branch}}",
+          "sources": []
+        },
+        {
+          "name": "task_file",
+          "type": "file",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": null,
+          "expression": "{{start.ticket_file}}",
+          "sources": []
+        },
+        {
+          "name": "adw_id",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": null,
+          "expression": "{{system.adw_id}}",
+          "sources": []
+        }
+      ],
+      "outputs": [
+        {
+          "name": "pr_url",
+          "type": "url",
+          "description": "URL of the created (or existing) pull request.",
+          "options": [],
+          "expression": ""
+        }
+      ],
+      "on_failure": "abort",
+      "max_visits": 1,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "skill",
+        "command": "",
+        "skill": "pull-request",
+        "prompt": "",
+        "args": "{{source_branch}} {{target_branch}} {{task_file}} \"\" {{adw_id}}",
+        "model_override": null,
+        "idle_timeout_seconds": null,
+        "retry": {
+          "enabled": false,
+          "max_attempts": 1,
+          "delay_seconds": 0.0
+        }
+      }
+    },
+    {
+      "id": "end",
+      "label": "End",
+      "description": "",
+      "position": {
+        "x": 430.0,
+        "y": 1360.0
+      },
+      "inputs": [],
+      "outputs": [],
+      "on_failure": "abort",
+      "max_visits": 1,
+      "breakpoint": false,
+      "type": "end",
+      "config": {
+        "outputs": [
+          {
+            "name": "branch_name",
+            "type": "string",
+            "description": "",
+            "options": [],
+            "expression": "{{start.branch_name}}"
+          },
+          {
+            "name": "review_results",
+            "type": "file",
+            "description": "",
+            "options": [],
+            "expression": "{{review.results_file}}"
+          },
+          {
+            "name": "pr_url",
+            "type": "url",
+            "description": "",
+            "options": [],
+            "expression": "{{pr.pr_url}}"
+          }
+        ]
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-start-implement",
+      "source": "start",
+      "target": "implement",
+      "condition": null
+    },
+    {
+      "id": "e-implement-pre_gate",
+      "source": "implement",
+      "target": "pre_gate",
+      "condition": null
+    },
+    {
+      "id": "e-pre_gate-pre_gate_check",
+      "source": "pre_gate",
+      "target": "pre_gate_check",
+      "condition": null
+    },
+    {
+      "id": "e-pre_gate_check-review-pass",
+      "source": "pre_gate_check",
+      "target": "review",
+      "condition": "pass"
+    },
+    {
+      "id": "e-pre_gate_check-fix_pre_gate-fail",
+      "source": "pre_gate_check",
+      "target": "fix_pre_gate",
+      "condition": "fail"
+    },
+    {
+      "id": "e-fix_pre_gate-pre_gate",
+      "source": "fix_pre_gate",
+      "target": "pre_gate",
+      "condition": null
+    },
+    {
+      "id": "e-review-review_check",
+      "source": "review",
+      "target": "review_check",
+      "condition": null
+    },
+    {
+      "id": "e-review_check-commit-clean",
+      "source": "review_check",
+      "target": "commit",
+      "condition": "clean"
+    },
+    {
+      "id": "e-review_check-fix_review-blocked",
+      "source": "review_check",
+      "target": "fix_review",
+      "condition": "blocked"
+    },
+    {
+      "id": "e-fix_review-review",
+      "source": "fix_review",
+      "target": "review",
+      "condition": null
+    },
+    {
+      "id": "e-commit-pr",
+      "source": "commit",
+      "target": "pr",
+      "condition": null
+    },
+    {
+      "id": "e-pr-end",
+      "source": "pr",
+      "target": "end",
+      "condition": null
+    }
+  ],
+  "annotations": []
+}

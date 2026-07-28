@@ -1,0 +1,208 @@
+{
+  "id": "b22c9867",
+  "name": "Clients Reporting",
+  "description": "",
+  "category": "Reporting",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "start",
+      "label": "Start",
+      "description": "",
+      "position": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "inputs": [],
+      "outputs": [],
+      "on_failure": "abort",
+      "max_visits": 1,
+      "breakpoint": false,
+      "type": "start",
+      "config": {
+        "inputs": [
+          {
+            "name": "profile",
+            "type": "string",
+            "description": "Path to client profile YAML. Leave blank to auto-detect from project root",
+            "options": [],
+            "label": "",
+            "required": false,
+            "default": null,
+            "expression": "",
+            "sources": []
+          },
+          {
+            "name": "days",
+            "type": "string",
+            "description": "Number of days to include completed items for. Leave blank for default (14)",
+            "options": [],
+            "label": "",
+            "required": false,
+            "default": null,
+            "expression": "",
+            "sources": []
+          },
+          {
+            "name": "discussion_file",
+            "type": "string",
+            "description": "Path to discussion items .xlsx file. Leave blank to auto-detect from project root",
+            "options": [],
+            "label": "",
+            "required": false,
+            "default": null,
+            "expression": "",
+            "sources": []
+          },
+          {
+            "name": "highlights_file",
+            "type": "string",
+            "description": "Path to highlights .xlsx file. Leave blank to auto-detect from project root",
+            "options": [],
+            "label": "",
+            "required": false,
+            "default": null,
+            "expression": "",
+            "sources": []
+          },
+          {
+            "name": "output_dir",
+            "type": "string",
+            "description": "Where to save the report, relative to the agent's working directory. Leave blank to save in the agent's cwd",
+            "options": [],
+            "label": "",
+            "required": false,
+            "default": ".",
+            "expression": "",
+            "sources": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "end",
+      "label": "End",
+      "description": "",
+      "position": {
+        "x": 0.0,
+        "y": 380.0
+      },
+      "inputs": [],
+      "outputs": [],
+      "on_failure": "abort",
+      "max_visits": 1,
+      "breakpoint": false,
+      "type": "end",
+      "config": {
+        "outputs": []
+      }
+    },
+    {
+      "id": "agent-1",
+      "label": "Generate Client Report",
+      "description": "",
+      "position": {
+        "x": 1.0,
+        "y": 172.0
+      },
+      "inputs": [
+        {
+          "name": "profile",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": null,
+          "expression": "{{start.profile}}",
+          "sources": []
+        },
+        {
+          "name": "days",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": null,
+          "expression": "{{start.days}}",
+          "sources": []
+        },
+        {
+          "name": "output_dir",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": null,
+          "expression": "{{start.output_dir}}",
+          "sources": []
+        },
+        {
+          "name": "discussion_file",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": null,
+          "expression": "{{start.discussion_file}}",
+          "sources": []
+        },
+        {
+          "name": "highlights_file",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": false,
+          "default": null,
+          "expression": "{{start.highlights_file}}",
+          "sources": []
+        }
+      ],
+      "outputs": [
+        {
+          "name": "report_path",
+          "type": "file",
+          "description": "Path to the generated report PDF",
+          "options": [],
+          "expression": ""
+        }
+      ],
+      "on_failure": "abort",
+      "max_visits": 10,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "skill",
+        "command": "",
+        "skill": "generating-client-reports",
+        "prompt": "",
+        "args": "{{profile}} {{output_dir}} {{discussion_file}} {{highlights_file}} {{days}} ",
+        "model_override": null,
+        "idle_timeout_seconds": null,
+        "retry": {
+          "enabled": false,
+          "max_attempts": 1,
+          "delay_seconds": 0.0
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "start-agent-1",
+      "source": "start",
+      "target": "agent-1",
+      "condition": null
+    },
+    {
+      "id": "agent-1-end",
+      "source": "agent-1",
+      "target": "end",
+      "condition": null
+    }
+  ]
+}

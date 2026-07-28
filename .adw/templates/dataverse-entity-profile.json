@@ -1,0 +1,688 @@
+{
+  "id": "d3a7f2c9",
+  "name": "Dataverse Entity Profiler",
+  "description": "Given a Dataverse entity logical name and environment URL, orchestrates 7 read-only metadata and customization-inventory skills to produce a consolidated JSON + Markdown profile report.",
+  "category": "Dataverse",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "start",
+      "label": "Start",
+      "description": "",
+      "position": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "inputs": [],
+      "outputs": [],
+      "on_failure": "abort",
+      "max_visits": 1,
+      "breakpoint": false,
+      "type": "start",
+      "config": {
+        "inputs": [
+          {
+            "name": "entity",
+            "type": "string",
+            "description": "Logical name of the Dataverse entity to profile (e.g. account, contact, incident).",
+            "options": [],
+            "label": "Entity Logical Name",
+            "required": true,
+            "default": null,
+            "expression": "",
+            "sources": []
+          },
+          {
+            "name": "org_url",
+            "type": "string",
+            "description": "Your Dataverse environment URL (e.g. https://contoso.crm.dynamics.com/). Requires an active az login session.",
+            "options": [],
+            "label": "Dataverse Environment URL",
+            "required": true,
+            "default": null,
+            "expression": "",
+            "sources": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "prepare_task_dir",
+      "label": "Prepare Output Directory",
+      "description": "Creates docs/tasks/entity-profile-<entity>-<adw_id>/ and publishes its absolute path.",
+      "position": {
+        "x": 0.0,
+        "y": 160.0
+      },
+      "inputs": [
+        {
+          "name": "entity",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.entity}}",
+          "sources": []
+        }
+      ],
+      "outputs": [
+        {
+          "name": "task_dir",
+          "type": "directory",
+          "description": "Absolute path to the output directory for this profiling run.",
+          "options": [],
+          "expression": ""
+        }
+      ],
+      "on_failure": "abort",
+      "max_visits": 1,
+      "breakpoint": false,
+      "type": "script",
+      "config": {
+        "source": "from pathlib import Path\nimport re, shutil\nentity = shared.inputs.get('entity', 'entity')\nadw_id = shared.adw_id\nsafe_entity = re.sub(r'[^A-Za-z0-9_-]', '_', entity)\ntask_dir = Path.cwd() / 'docs' / 'tasks' / f'entity-profile-{safe_entity}-{adw_id}'\nif task_dir.exists():\n    shutil.rmtree(task_dir)\ntask_dir.mkdir(parents=True)\nresult = {'task_dir': str(task_dir)}",
+        "language": "python",
+        "parse_stdout": false,
+        "timeout_seconds": null,
+        "retry": {
+          "enabled": true,
+          "max_attempts": 3,
+          "delay_seconds": 5.0
+        }
+      }
+    },
+    {
+      "id": "metadata_entity",
+      "label": "Fetch Entity Schema",
+      "description": "Invokes dataverse-metadata-entity and writes entity.json.",
+      "position": {
+        "x": 0.0,
+        "y": 320.0
+      },
+      "inputs": [
+        {
+          "name": "entity",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.entity}}",
+          "sources": []
+        },
+        {
+          "name": "org_url",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.org_url}}",
+          "sources": []
+        },
+        {
+          "name": "task_dir",
+          "type": "directory",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{prepare_task_dir.task_dir}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "continue",
+      "max_visits": 10,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "prompt",
+        "command": "",
+        "skill": "",
+        "prompt": "Run the `dataverse-metadata-entity` skill.\n\nInputs:\n- entity: {{entity}}\n- org_url: {{org_url}}\n- output file: {{task_dir}}/entity.json\n\nSteps:\n1. Invoke the dataverse-metadata-entity skill with entity={{entity}} and org_url={{org_url}}.\n2. The skill will print a fenced ```json block. Extract the JSON exactly as printed — no modifications, no truncation.\n3. Write the extracted JSON verbatim to {{task_dir}}/entity.json using UTF-8 encoding.\n4. If the skill returns any error (az not found, az login failure, HTTP 401, HTTP 404 entity not found, or any other error), do NOT write any file. Report the full error message and stop immediately — do not produce a partial file.\n5. After successfully writing the file, confirm with: Wrote entity.json",
+        "args": "",
+        "model_override": null,
+        "idle_timeout_seconds": null,
+        "retry": {
+          "enabled": true,
+          "max_attempts": 3,
+          "delay_seconds": 5.0
+        }
+      }
+    },
+    {
+      "id": "metadata_relationships",
+      "label": "Fetch Relationships",
+      "description": "Invokes dataverse-metadata-relationships and writes relationships.json.",
+      "position": {
+        "x": 0.0,
+        "y": 480.0
+      },
+      "inputs": [
+        {
+          "name": "entity",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.entity}}",
+          "sources": []
+        },
+        {
+          "name": "org_url",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.org_url}}",
+          "sources": []
+        },
+        {
+          "name": "task_dir",
+          "type": "directory",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{prepare_task_dir.task_dir}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "continue",
+      "max_visits": 10,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "prompt",
+        "command": "",
+        "skill": "",
+        "prompt": "Run the `dataverse-metadata-relationships` skill.\n\nInputs:\n- entity: {{entity}}\n- org_url: {{org_url}}\n- output file: {{task_dir}}/relationships.json\n\nSteps:\n1. Invoke the dataverse-metadata-relationships skill with entity={{entity}} and org_url={{org_url}}.\n2. The skill will print a fenced ```json block. Extract the JSON exactly as printed — no modifications, no truncation.\n3. Write the extracted JSON verbatim to {{task_dir}}/relationships.json using UTF-8 encoding.\n4. If the skill returns any error (az not found, az login failure, HTTP 401, HTTP 404 entity not found, or any other error), do NOT write any file. Report the full error message and stop immediately.\n5. After successfully writing the file, confirm with: Wrote relationships.json",
+        "args": "",
+        "model_override": null,
+        "idle_timeout_seconds": null,
+        "retry": {
+          "enabled": true,
+          "max_attempts": 3,
+          "delay_seconds": 5.0
+        }
+      }
+    },
+    {
+      "id": "metadata_optionsets",
+      "label": "Fetch Option Sets",
+      "description": "Invokes dataverse-metadata-optionsets in entity mode and writes optionsets.json.",
+      "position": {
+        "x": 0.0,
+        "y": 640.0
+      },
+      "inputs": [
+        {
+          "name": "entity",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.entity}}",
+          "sources": []
+        },
+        {
+          "name": "org_url",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.org_url}}",
+          "sources": []
+        },
+        {
+          "name": "task_dir",
+          "type": "directory",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{prepare_task_dir.task_dir}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "continue",
+      "max_visits": 10,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "prompt",
+        "command": "",
+        "skill": "",
+        "prompt": "Run the `dataverse-metadata-optionsets` skill in ENTITY-LOCAL mode.\n\nInputs:\n- entity: {{entity}}\n- org_url: {{org_url}}\n- output file: {{task_dir}}/optionsets.json\n\nSteps:\n1. Invoke the dataverse-metadata-optionsets skill with entity={{entity}} and org_url={{org_url}}. IMPORTANT: use entity-local mode only. Do NOT pass --list-global, do NOT pass --global-name. Retrieve only the option sets belonging to this specific entity.\n2. The skill will print a fenced ```json block. Extract the JSON exactly as printed — no modifications, no truncation.\n3. Write the extracted JSON verbatim to {{task_dir}}/optionsets.json using UTF-8 encoding.\n4. If the skill returns any error (az not found, az login failure, HTTP 401, HTTP 404 entity not found, or any other error), do NOT write any file. Report the full error message and stop immediately.\n5. After successfully writing the file, confirm with: Wrote optionsets.json",
+        "args": "",
+        "model_override": null,
+        "idle_timeout_seconds": null,
+        "retry": {
+          "enabled": true,
+          "max_attempts": 3,
+          "delay_seconds": 5.0
+        }
+      }
+    },
+    {
+      "id": "metadata_status_transitions",
+      "label": "Fetch Status Transitions",
+      "description": "Invokes dataverse-metadata-status-transitions and writes status-transitions.json.",
+      "position": {
+        "x": 0.0,
+        "y": 800.0
+      },
+      "inputs": [
+        {
+          "name": "entity",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.entity}}",
+          "sources": []
+        },
+        {
+          "name": "org_url",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.org_url}}",
+          "sources": []
+        },
+        {
+          "name": "task_dir",
+          "type": "directory",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{prepare_task_dir.task_dir}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "continue",
+      "max_visits": 10,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "prompt",
+        "command": "",
+        "skill": "",
+        "prompt": "Run the `dataverse-metadata-status-transitions` skill.\n\nInputs:\n- entity: {{entity}}\n- org_url: {{org_url}}\n- output file: {{task_dir}}/status-transitions.json\n\nSteps:\n1. Invoke the dataverse-metadata-status-transitions skill with entity={{entity}} and org_url={{org_url}}.\n2. The skill will print a fenced ```json block. Extract the JSON exactly as printed — no modifications, no truncation.\n3. Write the extracted JSON verbatim to {{task_dir}}/status-transitions.json using UTF-8 encoding.\n4. If the skill returns any error (az not found, az login failure, HTTP 401, HTTP 404 entity not found, or any other error), do NOT write any file. Report the full error message and stop immediately.\n5. After successfully writing the file, confirm with: Wrote status-transitions.json",
+        "args": "",
+        "model_override": null,
+        "idle_timeout_seconds": null,
+        "retry": {
+          "enabled": true,
+          "max_attempts": 3,
+          "delay_seconds": 5.0
+        }
+      }
+    },
+    {
+      "id": "metadata_keys",
+      "label": "Fetch Alternate Keys",
+      "description": "Invokes dataverse-metadata-keys and writes keys.json.",
+      "position": {
+        "x": 0.0,
+        "y": 960.0
+      },
+      "inputs": [
+        {
+          "name": "entity",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.entity}}",
+          "sources": []
+        },
+        {
+          "name": "org_url",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.org_url}}",
+          "sources": []
+        },
+        {
+          "name": "task_dir",
+          "type": "directory",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{prepare_task_dir.task_dir}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "continue",
+      "max_visits": 10,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "prompt",
+        "command": "",
+        "skill": "",
+        "prompt": "Run the `dataverse-metadata-keys` skill.\n\nInputs:\n- entity: {{entity}}\n- org_url: {{org_url}}\n- output file: {{task_dir}}/keys.json\n\nSteps:\n1. Invoke the dataverse-metadata-keys skill with entity={{entity}} and org_url={{org_url}}.\n2. The skill will print a fenced ```json block. Extract the JSON exactly as printed — no modifications, no truncation.\n3. Write the extracted JSON verbatim to {{task_dir}}/keys.json using UTF-8 encoding.\n4. If the skill returns any error (az not found, az login failure, HTTP 401, HTTP 404 entity not found, or any other error), do NOT write any file. Report the full error message and stop immediately.\n5. After successfully writing the file, confirm with: Wrote keys.json",
+        "args": "",
+        "model_override": null,
+        "idle_timeout_seconds": null,
+        "retry": {
+          "enabled": true,
+          "max_attempts": 3,
+          "delay_seconds": 5.0
+        }
+      }
+    },
+    {
+      "id": "metadata_privileges",
+      "label": "Fetch Security Privileges",
+      "description": "Invokes dataverse-metadata-privileges and writes privileges.json.",
+      "position": {
+        "x": 0.0,
+        "y": 1120.0
+      },
+      "inputs": [
+        {
+          "name": "entity",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.entity}}",
+          "sources": []
+        },
+        {
+          "name": "org_url",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.org_url}}",
+          "sources": []
+        },
+        {
+          "name": "task_dir",
+          "type": "directory",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{prepare_task_dir.task_dir}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "continue",
+      "max_visits": 10,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "prompt",
+        "command": "",
+        "skill": "",
+        "prompt": "Run the `dataverse-metadata-privileges` skill.\n\nInputs:\n- entity: {{entity}}\n- org_url: {{org_url}}\n- output file: {{task_dir}}/privileges.json\n\nSteps:\n1. Invoke the dataverse-metadata-privileges skill with entity={{entity}} and org_url={{org_url}}.\n2. The skill will print a fenced ```json block. Extract the JSON exactly as printed — no modifications, no truncation.\n3. Write the extracted JSON verbatim to {{task_dir}}/privileges.json using UTF-8 encoding.\n4. If the skill returns any error (az not found, az login failure, HTTP 401, HTTP 404 entity not found, or any other error), do NOT write any file. Report the full error message and stop immediately.\n5. After successfully writing the file, confirm with: Wrote privileges.json",
+        "args": "",
+        "model_override": null,
+        "idle_timeout_seconds": null,
+        "retry": {
+          "enabled": true,
+          "max_attempts": 3,
+          "delay_seconds": 5.0
+        }
+      }
+    },
+    {
+      "id": "customization_inventory",
+      "label": "Fetch Customization Inventory",
+      "description": "Invokes dataverse-customization-inventory in entity mode and writes inventory.json.",
+      "position": {
+        "x": 0.0,
+        "y": 1280.0
+      },
+      "inputs": [
+        {
+          "name": "entity",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.entity}}",
+          "sources": []
+        },
+        {
+          "name": "org_url",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.org_url}}",
+          "sources": []
+        },
+        {
+          "name": "task_dir",
+          "type": "directory",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{prepare_task_dir.task_dir}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "continue",
+      "max_visits": 10,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "skill",
+        "command": "",
+        "skill": "dataverse-customization-inventory",
+        "prompt": "",
+        "args": "--mode entity --entity {{entity}} --org-url {{org_url}} --output {{task_dir}}/inventory.json",
+        "model_override": null,
+        "idle_timeout_seconds": null,
+        "retry": {
+          "enabled": true,
+          "max_attempts": 3,
+          "delay_seconds": 5.0
+        }
+      }
+    },
+    {
+      "id": "consolidate",
+      "label": "Consolidate Report",
+      "description": "Reads all 7 JSON outputs and writes the strict-template Markdown profile report.",
+      "position": {
+        "x": 0.0,
+        "y": 1440.0
+      },
+      "inputs": [
+        {
+          "name": "entity",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.entity}}",
+          "sources": []
+        },
+        {
+          "name": "org_url",
+          "type": "string",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{start.org_url}}",
+          "sources": []
+        },
+        {
+          "name": "task_dir",
+          "type": "directory",
+          "description": "",
+          "options": [],
+          "label": "",
+          "required": true,
+          "default": null,
+          "expression": "{{prepare_task_dir.task_dir}}",
+          "sources": []
+        }
+      ],
+      "outputs": [],
+      "on_failure": "continue",
+      "max_visits": 10,
+      "breakpoint": false,
+      "type": "agent",
+      "config": {
+        "mode": "prompt",
+        "command": "",
+        "skill": "",
+        "prompt": "Read the 7 JSON files in {{task_dir}} and write a consolidated Markdown profile report to {{task_dir}}/report.md.\n\nFiles to read:\n- {{task_dir}}/entity.json\n- {{task_dir}}/relationships.json\n- {{task_dir}}/optionsets.json\n- {{task_dir}}/status-transitions.json\n- {{task_dir}}/keys.json\n- {{task_dir}}/privileges.json\n- {{task_dir}}/inventory.json\n\nWrite {{task_dir}}/report.md with EXACTLY this structure (7 H2 sections, in this order, direct data transcription only — no editorial paragraphs, no extra sections):\n\n# Entity Profile: {{entity}}\n> Environment: {{org_url}}\n\n## Schema\nMarkdown table of all attributes from entity.json: | Logical Name | Display Name | Type | Required | Notes |\n\n## Relationships\nTables from relationships.json: 1:N relationships, N:1 relationships, N:N relationships.\n\n## Option Sets\nFrom optionsets.json: each option set name with its values as a list.\n\n## Status Model\nFrom status-transitions.json: statecode values and statuscode values with allowed transitions.\n\n## Alternate Keys\nFrom keys.json: each alternate key name with its constituent attribute logical names.\n\n## Security Privileges\nFrom privileges.json: table with columns | Privilege | Basic | Local | Deep | Global |\n\n## Customizations\nFrom inventory.json: sub-sections for Plugins, Custom APIs, Flows, Business Rules, Classic Workflows, Business Process Flows, Service Endpoints, Web Resources. Omit a sub-section entirely if its array is empty. If ALL sub-sections are empty write only '(none)'.\n\nRules:\n- All 7 H2 headings must always appear, even when data is empty (write '(none)' for that section).\n- No 8th heading. No editorial commentary.\n- UTF-8 encoding, LF line endings.\n- After writing the file confirm with: Wrote report.md",
+        "args": "",
+        "model_override": null,
+        "idle_timeout_seconds": null,
+        "retry": {
+          "enabled": true,
+          "max_attempts": 3,
+          "delay_seconds": 5.0
+        }
+      }
+    },
+    {
+      "id": "end",
+      "label": "End",
+      "description": "",
+      "position": {
+        "x": 0.0,
+        "y": 1600.0
+      },
+      "inputs": [],
+      "outputs": [],
+      "on_failure": "abort",
+      "max_visits": 1,
+      "breakpoint": false,
+      "type": "end",
+      "config": {
+        "outputs": [
+          {
+            "name": "task_dir",
+            "type": "directory",
+            "description": "Directory containing all 8 output files: 7 skill JSON files + report.md.",
+            "options": [],
+            "expression": "{{prepare_task_dir.task_dir}}"
+          }
+        ]
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-start-prepare",
+      "source": "start",
+      "target": "prepare_task_dir",
+      "condition": null
+    },
+    {
+      "id": "e-prepare-entity",
+      "source": "prepare_task_dir",
+      "target": "metadata_entity",
+      "condition": null
+    },
+    {
+      "id": "e-entity-relationships",
+      "source": "metadata_entity",
+      "target": "metadata_relationships",
+      "condition": null
+    },
+    {
+      "id": "e-relationships-optionsets",
+      "source": "metadata_relationships",
+      "target": "metadata_optionsets",
+      "condition": null
+    },
+    {
+      "id": "e-optionsets-status",
+      "source": "metadata_optionsets",
+      "target": "metadata_status_transitions",
+      "condition": null
+    },
+    {
+      "id": "e-status-keys",
+      "source": "metadata_status_transitions",
+      "target": "metadata_keys",
+      "condition": null
+    },
+    {
+      "id": "e-keys-privileges",
+      "source": "metadata_keys",
+      "target": "metadata_privileges",
+      "condition": null
+    },
+    {
+      "id": "e-privileges-inventory",
+      "source": "metadata_privileges",
+      "target": "customization_inventory",
+      "condition": null
+    },
+    {
+      "id": "e-inventory-consolidate",
+      "source": "customization_inventory",
+      "target": "consolidate",
+      "condition": null
+    },
+    {
+      "id": "e-consolidate-end",
+      "source": "consolidate",
+      "target": "end",
+      "condition": null
+    }
+  ]
+}

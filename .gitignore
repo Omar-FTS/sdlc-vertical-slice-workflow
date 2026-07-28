@@ -20,3 +20,12 @@ storage.json
 .playwright-cli/
 .playwright-screenshots/
 .playwright-tests/
+
+# .NET / Visual Studio
+bin/
+obj/
+*.user
+appsettings.Local.json
+/TestResults
+.vs/
+*.suo

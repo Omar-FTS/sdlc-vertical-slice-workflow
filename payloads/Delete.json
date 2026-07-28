@@ -1,0 +1,20 @@
+{
+  "MessageName": "Delete",
+  "PrimaryEntityName": "account",
+  "PrimaryEntityId": "234ec9e7-de76-f111-ab0e-000d3a340fc1",
+  "OperationId": "bbdbd5aa-f576-f111-ab0e-000d3a340fc1",
+  "OperationCreatedOn": "/Date(1783093300000+0000)/",
+  "InputParameters": [
+    { "key": "Target", "value": {
+      "__type": "EntityReference:...",
+      "LogicalName": "account",
+      "Id": "234ec9e7-de76-f111-ab0e-000d3a340fc1"
+    }}
+  ],
+  "PreEntityImages": [ { "key": "AsynchronousStepPrimaryName", "value": {
+    "LogicalName": "account", "Id": "234ec9e7-de76-f111-ab0e-000d3a340fc1",
+    "Attributes": [ { "key": "name", "value": "TEST SERVICE BUS ACCOUNT23" } ] } } ],
+  "SharedVariables": [ { "key": "ChangedEntityTypes",
+    "value": [ { "key": "account", "value": "Update" } ] } ],
+  "Stage": 40, "Mode": 1
+}

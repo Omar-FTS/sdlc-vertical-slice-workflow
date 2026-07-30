@@ -1,0 +1,1311 @@
+openapi: 3.1.0
+info:
+  title: Mobile Backend & Dynamics 365 Sync Layer — Device & Admin API
+  version: 3.2.0
+  summary: REST surface for the per-user sync cache in front of Dynamics 365 (Dataverse).
+  description: |
+    Derived from the Architecture PRD v3.2 (mobile-backend-dynamics365-prd-v3.2.html).
+
+    The backend is a broker between Dataverse and ~500 internal mobile devices. Three flows:
+
+    * **Initial sync** — a resumable, paged OBO pull of the user's visible slice (DR-07).
+    * **Ongoing sync** — cursor-based delta pull (`GET /sync`) delivering changes, tombstones
+      and write outcomes in one ordered stream, signalled by an SSE doorbell (DR-01, DR-06, DR-18).
+    * **Write-back** — enqueue-only writes (`POST /writeback` → `202`), drained to Dataverse by
+      impersonation with If-Match conflict detection; fates arrive as `writeResult` items on the
+      same cursor (DR-09, DR-12, DR-18).
+
+    **Security model (DR-05, DR-10).** Every call runs under the caller's Entra ID bearer token.
+    Reads execute against Dataverse On-Behalf-Of the user; Dataverse is the sole security
+    authority — this API never evaluates who-can-see-what. `deviceId` is a **routing key, never an
+    identity claim**: every device-scoped call verifies the device belongs to the token's user and
+    returns `403` on mismatch without revealing whether the device exists. The user id always
+    comes from the validated token, never from the payload.
+
+    **Versioning (DR-21, v3.2).** The `/api/v1` path segment is the declared major version —
+    the one breaking-change boundary. Within v1 the contract evolves **additively only**: the
+    server may add optional response fields and new endpoints; it never removes or renames
+    fields, changes cursor or token semantics, or adds required request fields. Every device
+    call carries `X-App-Version`; the server persists it (`sync.Device.AppVersion`), may gate
+    new payload features per device build instead of cutting a new major version, and refuses
+    a build below the config-driven `MinSupportedAppVersion` with `426 Upgrade Required` on
+    every device route. The admin surface shares the version but may change freely — it
+    deploys with the backend, so there is no fleet lag to manage. A contract change without a
+    diff to this file is the forbidden operation.
+
+    **Client obligations that are part of the contract:**
+    * Apply a delta durably **before** adopting `newCursor`; send it as `since` on the next pull.
+      A lost response re-requests the same range — the pull is an idempotent re-fetch.
+    * Clear an outbox entry **only** on a confirmed `applied`/`conflict` outcome — never on `202`.
+    * On `410 Gone`: show the pending outbox edits to the user, discard the outbox, wipe local
+      sync state, and re-enroll as a new install. No resubmission of a reaped device's outbox.
+    * **Tolerant reader (v3.2, DR-21):** ignore unknown JSON fields anywhere in a response;
+      skip sync items with an unrecognized `kind` and write results with an unrecognized
+      `status` — emit a telemetry breadcrumb, never crash. New kinds/statuses only ever ship
+      gated to app versions that understand them.
+    * On `426 Upgrade Required`: show a blocking upgrade screen and send the user to
+      `upgradeUrl` (the platform's store listing — OQ-11). **Keep the outbox and local
+      store** — software-staleness is not data-staleness: after the update, sync and the
+      outbox drain resume where they left off (contrast `410`).
+
+    The PRD (API-contract round, 2026-07-09) names `POST /devices` (server-issued DeviceId),
+    `GET /sync/initial`, `GET /sync` and `POST /writeback`. The remaining route names (device
+    PATCH, SSE path, attachments, admin surface) are proposed here and marked
+    `x-prd-derived: true`; their semantics are the PRD's.
+  contact:
+    name: y.obaid@foothillsolutions.com
+    email: y.obaid@foothillsolutions.com
+
+servers:
+  - url: https://{appservice}.azurewebsites.net/api/v1
+    description: >
+      Azure App Service (Standard S2 Linux, single instance — DR-03). The `/api/v1` segment
+      is the declared major version (DR-21): a breaking change gets a new segment; everything
+      else evolves additively inside v1.
+    variables:
+      appservice:
+        default: mobile-backend
+
+security:
+  - entraId: []
+
+tags:
+  - name: Enrollment
+    description: Device install registration and push-handle upkeep (sync.Device lifecycle).
+  - name: Initial sync
+    description: Flow 1 — the resumable paged bulk pull, run as the user (DR-07).
+  - name: Sync
+    description: Flow 2 — cursor-based delta pull and the SSE doorbell (DR-01, DR-04, DR-06).
+  - name: Write-back
+    description: Flow 3 — enqueue-only writes and asynchronous outcomes (DR-09, DR-12, DR-18).
+  - name: Records
+    description: On-demand record content that never rides the sync payload (attachments).
+  - name: Admin
+    description: >
+      Authenticated, audited admin surface — Entra-gated to a named admin group; every access
+      logged (OQ-7d). Provisioning, DLQ resolution, worker control.
+
+paths:
+
+  /devices:
+    post:
+      operationId: enrollDevice
+      tags: [Enrollment]
+      summary: Enroll a device install
+      description: |
+        Registers a new install for the token's user. Creates the `sync.Device` row
+        (`IsActive = 1`, `Cursor = 0`, `LastSeq = 0`) — the device is a fan-out target **from
+        this instant**, so the change feed captures every change concurrent with the initial
+        bulk pull (no watermark to seed). If this is the user's first active device, the sweep
+        watermark (`sync.SweepState`, DR-20) is seeded to the enrollment instant for every
+        in-profile table.
+
+        Re-enrollment after a `410 Gone` is the same call — a fresh `deviceId` is issued.
+
+        `appVersion` is **required** (v3.2, DR-21) — persisted to `sync.Device.AppVersion`
+        and kept fresh afterwards via `PATCH /devices/{deviceId}` and the `X-App-Version`
+        header. An unsupported build cannot enroll (`426`).
+      parameters:
+        - $ref: '#/components/parameters/appVersionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceEnrollment'
+      responses:
+        '201':
+          description: Device enrolled. Begin Flow 1 with `GET /sync/initial`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Device'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '426': { $ref: '#/components/responses/UpgradeRequired' }
+
+  /devices/{deviceId}:
+    patch:
+      operationId: updateDevice
+      tags: [Enrollment]
+      x-prd-derived: true
+      summary: Update push handle / app version
+      description: >
+        Refreshes the device's Notification Hubs registration token (`PushHandle`) or
+        `AppVersion` — call it on app update (v3.2, DR-21; the `X-App-Version` header keeps
+        the column fresh between PATCHes). Device binding enforced: `403` if the device does
+        not belong to the token's user.
+      parameters:
+        - $ref: '#/components/parameters/deviceIdPath'
+        - $ref: '#/components/parameters/appVersionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceUpdate'
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Device'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceMismatch' }
+        '410': { $ref: '#/components/responses/DeviceGone' }
+        '426': { $ref: '#/components/responses/UpgradeRequired' }
+
+  /sync/initial:
+    get:
+      operationId: pullInitialPage
+      tags: [Initial sync]
+      summary: Pull one page of the initial bulk sync (resumable)
+      description: |
+        Flow 1 (DR-07). For each in-profile table the backend runs the profile view's query
+        **as the user** (On-Behalf-Of), server-paged by Dataverse
+        (`Prefer: odata.maxpagesize` + `@odata.nextLink`). No security logic in the backend,
+        no impersonation on this path. Every record fetched confirms the reverse index
+        (`ConfirmHolder`), so the user's whole slice becomes targetable by the fan-out as a
+        byproduct.
+
+        **Stable paging order (validation round, 2026-07-09):** every table's query MUST
+        include a deterministic `$orderby` on an immutable unique key —
+        `createdon asc, <primarykey> asc`. Server paging is only stable against concurrent
+        writes when the sort key is unique and immutable, and a resumable pull can span
+        hours; without the ordering, a concurrent write can move a record across the page
+        boundary of an in-flight pull and it is silently never fetched (page drift). A
+        record skipped despite the ordering self-heals via the nightly reconciliation diff
+        (DR-14 tier 3), worst case one business day.
+
+        The client pages tables sequentially: call with no `continuationToken` to start, then
+        echo each response's token. The token is **opaque and device-durable** (current table +
+        Dataverse page cookie + tables remaining) — an interrupted sync resumes page-by-page,
+        never restarts. When `continuationToken` is `null` the bulk pull is complete: switch to
+        Flow 2 with `GET /sync?since=0` to drain everything the live feed captured during the
+        pull (overlap is a harmless idempotent re-fetch).
+
+        Attachments never ride this payload — they load lazily on record-open (see
+        `/records/.../attachments`).
+
+        **Token format version (v3.2, DR-21):** the opaque token embeds a format version —
+        a resumable pull can span hours and straddle a backend deploy. The server always
+        reads tokens minted by the previous deployment; a token it can no longer read is
+        rejected with `400` (problem `type: continuation-token-stale`) whose body carries a
+        `restartToken` positioned at the **start of the current table** — resume from there;
+        the whole pull never restarts and a token is never mis-parsed.
+      parameters:
+        - $ref: '#/components/parameters/deviceIdQuery'
+        - $ref: '#/components/parameters/appVersionHeader'
+        - name: continuationToken
+          in: query
+          required: false
+          description: Opaque token from the previous page. Omit to start from the beginning.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: One page of the user's visible, in-filter slice for the current table.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InitialSyncPage'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceMismatch' }
+        '410': { $ref: '#/components/responses/DeviceGone' }
+        '426': { $ref: '#/components/responses/UpgradeRequired' }
+        '429':
+          description: >
+            Back-pressure — the user's own Dataverse budget, **or the rollout concurrency cap
+            on simultaneous initial syncs** (DR-07: stagger onboarding, cap concurrent initial
+            syncs). Honor `Retry-After` and retry with the **same continuation token** —
+            nothing is lost; the sync resumes page-by-page.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait before retrying.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /sync:
+    get:
+      operationId: pullDelta
+      tags: [Sync]
+      summary: 'Cursor-based delta pull: changes + tombstones + write outcomes'
+      description: |
+        Flow 2's delivery leg — the one hot read (DR-06 §C, DR-09, DR-18). Returns the merged
+        `sync.ChangeFeed ∪ sync.WriteOutcome` stream for this device, ordered by the per-device
+        `Seq`, strictly after the client-supplied cursor. The cursor is **device-authoritative**:
+        the read keys off `since` (the device's last durably-applied Seq), never off server
+        state, so a lost response or client crash just re-requests the same range.
+
+        **Sweep (step 0, DR-20):** when the user's sweep is due (~15 min, server-enforced), the
+        handler first runs the `modifiedon` discovery sweep as the user; its discoveries land as
+        ordinary mark-stale rows above the cursor and ride this same response. No client
+        parameter exists for this — the device contract is unchanged.
+
+        **Body fetches** run as the user (OBO) **through the profile view's filter**
+        (`id` ∧ filter conditions, `$select`ed to profile columns). In-filter success → a
+        `change` item carrying the body incl. `versionnumber` (the device's new base version,
+        DR-12). `403`/`404`/empty-in-filter → a `tombstone` item (terminal for this user).
+        Transient failures (`429`/timeout/`5xx`) are retried in-pull (2 retries, 1 s / 4 s,
+        `Retry-After` wins, ~10 s shared budget) and otherwise **stop delivery**: the response
+        then carries only the contiguous delivered prefix and `newCursor` points at its last
+        row — never `MAX(Seq)`. Quarantined rows (5 failed pulls) are excluded so the cursor
+        advances past them.
+
+        `writeResult` items deliver the fate of each accepted edit by `clientChangeId`
+        (applied / rejected / conflict — DR-18). Human-readable `message` text is mapped from
+        the raw `dvErrorCode` at read time from the versioned mapping file.
+
+        The response is paged only when very large: `hasMore = true` means adopt `newCursor`
+        (after durably applying) and pull again immediately.
+      parameters:
+        - $ref: '#/components/parameters/deviceIdQuery'
+        - $ref: '#/components/parameters/appVersionHeader'
+        - name: since
+          in: query
+          required: true
+          description: >
+            The device's cursor — the last Seq it has durably applied. `0` on the first delta
+            pull after initial sync completes.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+      responses:
+        '200':
+          description: >
+            The ordered delta since the cursor. May be empty (`items: []`,
+            `newCursor == since`) — the foreground safety-net pull makes this nearly free.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncDelta'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceMismatch' }
+        '410': { $ref: '#/components/responses/DeviceGone' }
+        '426': { $ref: '#/components/responses/UpgradeRequired' }
+        '429':
+          description: >
+            Backend **self-protection only** — a hot-looping client or a stampede. Never
+            emitted for Dataverse budget exhaustion: that case returns `200` with the
+            contiguous delivered prefix and the next pull continues (DDL §C, API round
+            2026-07-09). Always retryable per `Retry-After` — the cursor makes a delayed
+            pull lossless; never treat as fatal.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait before retrying.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /sync/events:
+    get:
+      operationId: openDoorbell
+      tags: [Sync]
+      x-prd-derived: true
+      summary: SSE doorbell — "pull now" stream
+      description: |
+        The real-time doorbell (DR-01): a one-way `GET` returning `text/event-stream`, served
+        by native ASP.NET Core SSE from the in-process registry. **Signal, never payload**
+        (DR-04): events carry record ids + change type only; data always arrives via
+        `GET /sync`. At-most-once — a missed ring is covered by the on-foreground safety-net
+        pull, so no replay buffer or `Last-Event-ID` is used.
+
+        **Stream lifecycle (contract):**
+        * Heartbeat comment frame (`: keepalive`) every 30 s — under App Service's ~230 s
+          idle timeout. A failed heartbeat write removes the registry entry server-side.
+        * The stream's lifetime is bounded by the token that opened it: at token `exp` the
+          server sends a final `reauth` event and closes. The client acquires a fresh token,
+          reconnects (eventflux refresh hook), and the standard on-connect delta pull covers
+          the gap.
+        * Response buffering is disabled on this route; no intermediary may buffer
+          `text/event-stream`.
+
+        **Event types:**
+        * `sync` — data: `{"records":[{"entityName":"account","recordId":"<guid>","changeType":"upsert|tombstone"}]}`
+          Bursts are debounced into one ring per device.
+        * `reauth` — final event before server close at token expiry; data: `{}`.
+      parameters:
+        - $ref: '#/components/parameters/deviceIdQuery'
+        - $ref: '#/components/parameters/appVersionHeader'
+      responses:
+        '200':
+          description: Open SSE stream (held until token expiry or disconnect).
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: SSE frames as documented above.
+              examples:
+                ring:
+                  summary: A doorbell followed by the reauth close
+                  value: |
+                    : keepalive
+
+                    event: sync
+                    data: {"records":[{"entityName":"account","recordId":"7c9d99f8-f576-f111-ab0e-000d3a340e58","changeType":"upsert"}]}
+
+                    event: reauth
+                    data: {}
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceMismatch' }
+        '410': { $ref: '#/components/responses/DeviceGone' }
+        '426': { $ref: '#/components/responses/UpgradeRequired' }
+
+  /writeback:
+    post:
+      operationId: submitWriteback
+      tags: [Write-back]
+      summary: Submit coalesced device edits (enqueue-only)
+      description: |
+        Flow 3's ingress (DR-09). The App Service **never writes to Dataverse inline**: it
+        authenticates the request (device binding — `403` on mismatch), enqueues **one durable
+        Service Bus message per `(device, record)`** — changed fields + base row version +
+        client change ID + the user's id, **no token** — with `SessionId = recordId` so
+        same-record edits can never reorder, and returns `202 Accepted` with the client change
+        IDs.
+
+        `202` means **safely queued, never applied**. The outbox entry must stay until a
+        confirmed outcome arrives as a `writeResult` on `GET /sync`. A drain worker applies
+        each message by impersonating the user (`CallerObjectId`): an `update` PATCHes with
+        `If-Match: W/"<effectiveBase>"` — conflicts are detected before device-wins overwrites
+        (DR-12); base-version chaining prevents self-conflicts from rapid re-edits — and a
+        `create` POSTs the row under the client-supplied GUID (no conflict path; the landed
+        create's own event echoes back to the creator's devices, matched locally by that
+        GUID). Retries and DLQ replay work at any delay because no token rides the message.
+
+        A device returning from offline coalesces its outbox per record and submits once —
+        30 edits are one request. Resubmitting the same `clientChangeId` is idempotent
+        end-to-end (the outcome table is the dedup ledger).
+
+        Steady-state outcome latency is seconds; the published worst case after a fleet-wide
+        reconnect is ≈ queued edits ÷ ~20 req/s (~12.5 min at 15,000 messages) — the pending
+        badge is the designed carrier of that wait.
+
+        A reaped device is **refused with `410 Gone` — nothing is enqueued**: stale beyond the
+        reap window is read-only evidence, not writable intent; the re-enroll contract
+        discards the outbox, it never drains.
+      parameters:
+        - $ref: '#/components/parameters/appVersionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WritebackRequest'
+      responses:
+        '202':
+          description: All edits durably enqueued. Fates arrive on the sync cursor.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WritebackAccepted'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceMismatch' }
+        '410': { $ref: '#/components/responses/DeviceGone' }
+        '426': { $ref: '#/components/responses/UpgradeRequired' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /records/{entityName}/{recordId}/attachments/{attributeName}:
+    get:
+      operationId: getAttachment
+      tags: [Records]
+      x-prd-derived: true
+      summary: Lazy-load an attachment on record-open
+      description: |
+        Attachments (Dataverse file / image columns) never ride the bulk load or the delta —
+        they load lazily on record-open, **as the user**, over the same OBO path (DR-07).
+        Read-only in this design: nothing in the outbox or writeback contract carries a file
+        (offline attachment capture is a scope change — OQ-10).
+      parameters:
+        - $ref: '#/components/parameters/entityName'
+        - $ref: '#/components/parameters/recordId'
+        - $ref: '#/components/parameters/appVersionHeader'
+        - name: attributeName
+          in: path
+          required: true
+          description: Logical name of the file or image column.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Attachment content, streamed.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: The user cannot read this record (Dataverse's verdict, passed through).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: Record or column not found / no content.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '426': { $ref: '#/components/responses/UpgradeRequired' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /admin/provisioning:
+    post:
+      operationId: runProvisioning
+      tags: [Admin]
+      summary: Sync service-endpoint steps with the profile (idempotent)
+      description: |
+        The provisioning routine (DR-11): reads the Model-Driven App sync profile
+        (`appmodule → appmodulecomponent → savedquery`) and registers / unregisters the seven
+        `sdkmessageprocessingstep` rows per in-profile table, stamping
+        **FilteringAttributes = profile columns ∪ the view's filter-referenced columns** on each
+        `Update` step.
+
+        The same run also owns the **org-wide registrations that are not per-table** (DR-14):
+        the tier-1 security-config steps (`role` Update, deduped by `parentroleid`;
+        `systemuser` Update with `FilteringAttributes = businessunitid, parentsystemuserid`),
+        and it refreshes the **cascade-share map** — which in-profile parents cascade shares
+        into which in-profile children, read from relationship metadata — consulted by DR-14's
+        cascade trigger. Run on demand after any profile or filter edit; rare and idempotent.
+        Rides the normal solution ALM — this touches Dynamics customizations.
+      security:
+        - entraId: [admin]
+      responses:
+        '200':
+          description: Steps reconciled with the profile.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisioningResult'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+
+  /admin/outcomes:
+    get:
+      operationId: listWriteOutcomes
+      tags: [Admin]
+      x-prd-derived: true
+      summary: Inspect write outcomes, including PII columns (audited)
+      description: |
+        The audited inspection surface OQ-7(d) requires for the PII resting in
+        `sync.WriteOutcome`: **no direct human access to the store exists in prod** —
+        `ErrorDetail` and `ConflictValues` are readable only here. Entra-gated to the named
+        admin group; **every view is logged** to the §8 audit stream. `errorDetail` is served
+        exclusively on this endpoint — it is never delivered to devices (`writeResult` items
+        carry only the mapped `message`).
+
+        Joinable to the DLQ payload and the impersonation audit via `clientChangeId` — the
+        triad DR-09 promises for investigating a failed write without a user report. Rows age
+        out with the store's 65-day purge.
+      security:
+        - entraId: [admin]
+      parameters:
+        - name: userId
+          in: query
+          schema: { type: string, format: uuid }
+          description: Dataverse systemuserid of the writer.
+        - name: deviceId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: recordId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: clientChangeId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [applied, rejected, conflict]
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+          description: Lower bound on `enqueuedUtc`.
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - name: top
+          in: query
+          schema: { type: integer, default: 100, maximum: 1000 }
+      responses:
+        '200':
+          description: Matching outcome rows, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WriteOutcomeRecord'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+
+  /admin/dlq/{queue}/messages:
+    get:
+      operationId: listDlqMessages
+      tags: [Admin]
+      x-prd-derived: true
+      summary: Inspect dead-lettered messages (audited)
+      description: |
+        Peek the DLQ of either queue. Each `writeback` DLQ message is the reproducible case —
+        exact payload, user, Dataverse error, delivery history. **PII lives here**: access is
+        Entra-gated to the named admin group and every view is logged (OQ-7d).
+        Runbook SLA: DLQ resolved within one business day.
+      security:
+        - entraId: [admin]
+      parameters:
+        - $ref: '#/components/parameters/queueName'
+      responses:
+        '200':
+          description: Dead-lettered messages, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DlqMessage'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+
+  /admin/dlq/{queue}/messages/{sequenceNumber}/replay:
+    post:
+      operationId: replayDlqMessage
+      tags: [Admin]
+      x-prd-derived: true
+      summary: Replay a dead-lettered message
+      description: |
+        Re-enqueues a clone and completes the original (DR-18's protocol).
+
+        * `crm-events`: safe at any age and in any order (version guard + re-verify, DR-17).
+        * `writeback`: the server first runs the **supersession check** — if a *later* outcome
+          exists for the same (device, record), the replay is refused (`409`): device-wins
+          would overwrite the newer value with the older one. Resolve it with `reject` instead.
+      security:
+        - entraId: [admin]
+      parameters:
+        - $ref: '#/components/parameters/queueName'
+        - $ref: '#/components/parameters/dlqSequenceNumber'
+      responses:
+        '200':
+          description: Cloned, re-enqueued, original completed.
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404':
+          description: No such DLQ message.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: >
+            Superseded — a later outcome exists for the same (device, record); replay refused.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /admin/dlq/writeback/messages/{sequenceNumber}/reject:
+    post:
+      operationId: rejectDlqMessage
+      tags: [Admin]
+      x-prd-derived: true
+      summary: Manually reject a dead-lettered writeback edit
+      description: |
+        The other legal DLQ resolution (DR-18): records a **rejected** outcome via
+        `sync.RecordOutcome` with a reserved code (`operator-resolved` or `superseded`),
+        follows with the standard mark-stale for the writer's devices (so the revert shows
+        fetched server truth), and only **then** completes the DLQ message — the same
+        crash-safe order the drain worker uses. The device's outbox entry resolves on its next
+        pull instead of wearing the "syncing" badge forever.
+
+        **Deleting a DLQ message without recording an outcome is the one forbidden operation** —
+        this endpoint and `replay` are the only exits.
+      security:
+        - entraId: [admin]
+      parameters:
+        - $ref: '#/components/parameters/dlqSequenceNumber'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reasonCode]
+              properties:
+                reasonCode:
+                  type: string
+                  enum: [operator-resolved, superseded]
+                  description: Reserved code from the versioned error-mapping file.
+                note:
+                  type: string
+                  description: Operator note for the audit stream.
+      responses:
+        '200':
+          description: Outcome recorded, mark-stale queued, DLQ message completed.
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404':
+          description: No such DLQ message.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /admin/workers/{workerName}/restart:
+    post:
+      operationId: restartWorker
+      tags: [Admin]
+      x-prd-derived: true
+      summary: Restart a background worker stopped by the crash-loop breaker
+      description: >
+        OQ-8(b): a worker that fails N times in M minutes is stopped by the circuit breaker
+        (API and SSE stay alive) and alerts. This endpoint restarts it after investigation.
+      security:
+        - entraId: [admin]
+      parameters:
+        - name: workerName
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [fanout, drain, backstop, membership-diff, ttl-reverify, purge-reap]
+      responses:
+        '200':
+          description: Worker restarted.
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+
+components:
+
+  securitySchemes:
+    entraId:
+      type: oauth2
+      description: |
+        Microsoft Entra ID (workforce identities). The API validates the bearer token and
+        exchanges it On-Behalf-Of for Dataverse on read paths (DR-05, DR-10). The `admin`
+        scope maps to the named admin security group; every admin access is logged to the
+        §8 audit stream.
+      flows:
+        authorizationCode:
+          authorizationUrl: https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize
+          tokenUrl: https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token
+          scopes:
+            api://mobile-backend/access_as_user: Device API access (OBO into Dataverse)
+            admin: Audited admin surface
+
+  parameters:
+    appVersionHeader:
+      name: X-App-Version
+      in: header
+      required: true
+      description: >
+        The build's semantic version (v3.2, DR-21) — matches the app's `x.y.z+build`. Sent on
+        every device call: the server refreshes `sync.Device.AppVersion` from it (a cheap
+        column touch on the `/sync` path), may gate capability-varied payloads by it, and
+        compares it to the config-driven `MinSupportedAppVersion` — a build below the minimum
+        receives `426 Upgrade Required` instead of the normal response. Not sent on the admin
+        surface.
+      schema:
+        type: string
+        maxLength: 32
+    deviceIdQuery:
+      name: deviceId
+      in: query
+      required: true
+      description: >
+        The install's routing key. Verified against the token's user on every call; a mismatch
+        is `403` without revealing whether the device exists.
+      schema:
+        type: string
+        format: uuid
+    deviceIdPath:
+      name: deviceId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    entityName:
+      name: entityName
+      in: path
+      required: true
+      description: Dataverse logical name (e.g. `account`). Must be an in-profile table.
+      schema:
+        type: string
+    recordId:
+      name: recordId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    queueName:
+      name: queue
+      in: path
+      required: true
+      schema:
+        type: string
+        enum: [crm-events, writeback]
+    dlqSequenceNumber:
+      name: sequenceNumber
+      in: path
+      required: true
+      description: Service Bus sequence number of the dead-lettered message.
+      schema:
+        type: integer
+        format: int64
+
+  responses:
+    BadRequest:
+      description: Malformed request.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: Missing, expired or invalid bearer token.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    DeviceMismatch:
+      description: >
+        The presented `deviceId` does not belong to the token's user. Returned without
+        revealing whether the device exists (DR-06 §C auth binding).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    AdminForbidden:
+      description: Caller is not in the named admin group.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    DeviceGone:
+      description: |
+        The device was reaped (no successful sync in 60 days — DR-06). Machine-readable
+        re-enroll contract: the client must alert the user **showing the pending outbox edits
+        first**, discard the stale outbox (months-old base versions must not device-wins over
+        current truth), wipe local sync state, and re-enroll as a new install.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GoneReason'
+    UpgradeRequired:
+      description: |
+        The build is below the config-driven `MinSupportedAppVersion` (v3.2, DR-21).
+        Machine-readable upgrade contract — the software-staleness analogue of `410 Gone`,
+        with the **opposite data rule**: the client shows a blocking upgrade screen and
+        **preserves the outbox and local store**; pending edits drain normally after the
+        update. `upgradeUrl` is the platform's store listing (App Store / Google Play —
+        OQ-11), selected server-side by the device's platform.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/UpgradeRequiredReason'
+    TooManyRequests:
+      description: Back-pressure from the user's own Dataverse service-protection budget.
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Seconds to wait; always honored by clients.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+
+  schemas:
+
+    Problem:
+      type: object
+      description: Error envelope (RFC 9457 style).
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+
+    GoneReason:
+      type: object
+      required: [reason, action]
+      properties:
+        reason:
+          type: string
+          enum: [device-reaped]
+        action:
+          type: string
+          enum: [re-enroll]
+        message:
+          type: string
+          description: Human-readable explanation for logging; the UI copy is the client's.
+
+    UpgradeRequiredReason:
+      type: object
+      required: [reason, action, minVersion, upgradeUrl]
+      properties:
+        reason:
+          type: string
+          enum: [app-version-unsupported]
+        action:
+          type: string
+          enum: [upgrade]
+        minVersion:
+          type: string
+          description: The minimum supported build; compare against the running version.
+        upgradeUrl:
+          type: string
+          description: >
+            Platform store deep link (`itms-apps://…` / `market://…` — OQ-11), chosen by the
+            device's `Platform`.
+        message:
+          type: string
+          description: Human-readable explanation for logging; the UI copy is the client's.
+
+    DeviceEnrollment:
+      type: object
+      required: [platform, appVersion]
+      properties:
+        platform:
+          type: string
+          enum: [iOS, Android]
+        appVersion:
+          type: string
+          maxLength: 32
+          description: >
+            Required (v3.2, DR-21) — persisted to `sync.Device.AppVersion`; kept fresh via
+            `PATCH /devices/{deviceId}` and the `X-App-Version` header on every call.
+        pushHandle:
+          type: string
+          maxLength: 512
+          description: APNs / FCM registration token for Notification Hubs silent push.
+
+    DeviceUpdate:
+      type: object
+      properties:
+        pushHandle:
+          type: string
+          maxLength: 512
+        appVersion:
+          type: string
+          maxLength: 32
+
+    Device:
+      type: object
+      required: [deviceId, platform, isActive]
+      properties:
+        deviceId:
+          type: string
+          format: uuid
+          description: Server-issued install id — the routing key for all device-scoped calls.
+        platform:
+          type: string
+          enum: [iOS, Android]
+        appVersion:
+          type: [string, 'null']
+          description: >
+            Null only for legacy rows — v3.2 enrollment requires it and the
+            `X-App-Version` header keeps it fresh (DR-21).
+        isActive:
+          type: boolean
+
+    InitialSyncPage:
+      type: object
+      required: [entityName, records, continuationToken]
+      properties:
+        entityName:
+          type: string
+          description: The table this page belongs to (tables are paged sequentially).
+        records:
+          type: array
+          description: >
+            The user's visible, in-filter rows — `$select`ed to the profile's columns and
+            always including `versionnumber` (the base version for future edits, DR-12).
+          items:
+            $ref: '#/components/schemas/RecordBody'
+        continuationToken:
+          type: [string, 'null']
+          description: >
+            Opaque, device-durable resume token. `null` = bulk pull complete: switch to
+            `GET /sync?since=0`.
+        progress:
+          type: object
+          description: Optional progress hint for the UI.
+          properties:
+            tablesRemaining:
+              type: integer
+
+    RecordBody:
+      type: object
+      required: [entityName, recordId, versionNumber, attributes]
+      properties:
+        entityName:
+          type: string
+        recordId:
+          type: string
+          format: uuid
+        versionNumber:
+          type: integer
+          format: int64
+          description: >
+            Dataverse `versionnumber` — the device stores this as the record's base version
+            and stamps it on every outbox edit (DR-12).
+        attributes:
+          type: object
+          description: Profile-scoped column values, security-trimmed by Dataverse.
+          additionalProperties: true
+
+    SyncDelta:
+      type: object
+      required: [items, newCursor, hasMore]
+      properties:
+        items:
+          type: array
+          description: >
+            The merged ChangeFeed ∪ WriteOutcome stream in a single Seq order — consume in
+            order. Only the contiguous delivered prefix is ever returned.
+          items:
+            $ref: '#/components/schemas/SyncItem'
+        newCursor:
+          type: integer
+          format: int64
+          description: >
+            Seq of the last contiguous delivered row — adopt only after applying the delta
+            durably, then send as `since` on the next pull. Equal to `since` when nothing
+            moved.
+        hasMore:
+          type: boolean
+          description: True when the delta was paged; pull again immediately with `newCursor`.
+
+    SyncItem:
+      description: >
+        One row of the ordered stream. Discriminated by `kind`. Tolerant reader (v3.2,
+        DR-21): a client MUST skip an item whose `kind` it does not recognize — emit a
+        telemetry breadcrumb, apply the rest of the page, adopt `newCursor` as normal. New
+        kinds only ever ship gated to app versions that understand them.
+      oneOf:
+        - $ref: '#/components/schemas/ChangeItem'
+        - $ref: '#/components/schemas/TombstoneItem'
+        - $ref: '#/components/schemas/WriteResultItem'
+      discriminator:
+        propertyName: kind
+        mapping:
+          change: '#/components/schemas/ChangeItem'
+          tombstone: '#/components/schemas/TombstoneItem'
+          writeResult: '#/components/schemas/WriteResultItem'
+
+    ChangeItem:
+      type: object
+      required: [kind, seq, entityName, recordId, record]
+      properties:
+        kind:
+          type: string
+          const: change
+        seq:
+          type: integer
+          format: int64
+        entityName:
+          type: string
+        recordId:
+          type: string
+          format: uuid
+        record:
+          $ref: '#/components/schemas/RecordBody'
+      description: >
+        A record to upsert locally — the body was fetched as the user through the profile
+        filter at read time. Applying it must not clobber fields with pending outbox edits
+        (the client's shadow rule): pending values render on top, the server value is stored
+        beneath.
+
+    TombstoneItem:
+      type: object
+      required: [kind, seq, entityName, recordId]
+      properties:
+        kind:
+          type: string
+          const: tombstone
+        seq:
+          type: integer
+          format: int64
+        entityName:
+          type: string
+        recordId:
+          type: string
+          format: uuid
+      description: >
+        Remove the record locally. Emitted for a Dataverse delete, an access loss
+        (403), a 404, or a relevance-filter exit — the client treats all identically.
+
+    WriteResultItem:
+      type: object
+      required: [kind, seq, clientChangeId, status, recordId, entityName]
+      properties:
+        kind:
+          type: string
+          const: writeResult
+        seq:
+          type: integer
+          format: int64
+        clientChangeId:
+          type: string
+          format: uuid
+          description: Correlates to the outbox entry this fate resolves.
+        status:
+          type: string
+          enum: [applied, rejected, conflict]
+        recordId:
+          type: string
+          format: uuid
+        entityName:
+          type: string
+        newDvRowVersion:
+          type: [integer, 'null']
+          format: int64
+          description: >
+            Present for applied/conflict — the device adopts it as the record's new base
+            version. Always null for rejected (a vetoed write moved nothing).
+        dvErrorCode:
+          type: [string, 'null']
+          description: Raw Dataverse error code (rejected), or a reserved code
+            (`operator-resolved`, `superseded`) from a DLQ resolution.
+        message:
+          type: [string, 'null']
+          description: >
+            Plain-language reason, mapped from `dvErrorCode` at read time (versioned mapping
+            file — improvements apply retroactively). Unknown codes fall back to a generic
+            message; the raw Dataverse detail never leaves the server (audited admin
+            endpoint only — OQ-7d).
+        conflictValues:
+          type: [object, 'null']
+          additionalProperties: true
+          description: >
+            Conflict only — `{field: serverValueOverwritten}` captured on the If-Match 412
+            before device-wins re-applied. Values equal to what the device wrote are
+            suppressed. The client may downgrade entries matching its own pre-edit values to
+            informational (they never actually moved concurrently).
+      description: |
+        The durable fate of one accepted edit (DR-18). Client handling:
+        * `applied` — clear the outbox entry, adopt `newDvRowVersion`, badge drops silently.
+        * `conflict` — the write **applied** (device-wins) but overwrote concurrent server
+          values; clear the outbox entry, adopt `newDvRowVersion`, log `conflictValues`
+          informationally.
+        * `rejected` — platform veto; move the entry to the failed-edits inbox with the
+          mapped reason and actions (edit & resubmit / discard / retry). The paired
+          mark-stale on the same cursor delivers current server truth for the revert. If the
+          record was locally tombstoned, render "record no longer available" with the
+          attempted values and **discard** as the only action. A rejected **create** has no
+          server truth to revert to — no mark-stale accompanies it; the client deletes the
+          optimistic local row, preserving the attempted values in the failed-edits inbox
+          (edit & resubmit as a new create, or discard).
+
+        A create's outcome is only ever `applied` or `rejected` — the `conflict` status
+        cannot occur for `operation: create` (nothing to If-Match, DR-12).
+
+        Tolerant reader (v3.2, DR-21): an unrecognized `status` value is skipped with a
+        telemetry breadcrumb — the outbox entry stays pending until a recognized outcome
+        arrives (new statuses only ship gated to builds that understand them).
+
+    WritebackRequest:
+      type: object
+      required: [deviceId, edits]
+      properties:
+        deviceId:
+          type: string
+          format: uuid
+          description: Routing key — verified against the token's user (403 on mismatch).
+        edits:
+          type: array
+          minItems: 1
+          description: >
+            Coalesced per record: at most one edit per (record) per submission — offline
+            edits to the same record merge in the outbox before submission.
+          items:
+            $ref: '#/components/schemas/WritebackEdit'
+
+    WritebackEdit:
+      type: object
+      required: [clientChangeId, operation, entityName, recordId, baseRowVersion, changedFields]
+      properties:
+        clientChangeId:
+          type: string
+          format: uuid
+          description: >
+            Device-generated idempotency + correlation token. Resubmission with the same id
+            is a no-op end-to-end (the outcome table is the dedup ledger).
+        operation:
+          type: string
+          enum: [create, update]
+          description: >
+            Routes the drain: `update` → impersonated PATCH with If-Match on the effective
+            base; `create` → impersonated POST under the client-supplied `recordId` GUID —
+            no conflict path exists for a create (DR-12).
+        entityName:
+          type: string
+        recordId:
+          type: string
+          format: uuid
+          description: >
+            For a create, a **client-generated GUID** that becomes the record's permanent
+            Dataverse id — it keeps `SessionId = recordId` meaningful before the record
+            exists server-side, makes a redelivered create idempotent (duplicate-key on our
+            own GUID records as `applied`), and lets the next pull's echo match the
+            locally-created row.
+        baseRowVersion:
+          type: [integer, 'null']
+          format: int64
+          description: >
+            The record's `versionnumber` the device last pulled, captured at edit time — what
+            makes a conflict detectable (DR-12). The drain worker chains it past the device's
+            own undelivered landed writes before the If-Match. **Always null for
+            `operation: create`** (nothing exists to version yet). **Required for
+            `operation: update`, with one exception:** an offline edit to a locally-created
+            record whose create hasn't landed yet also sends null and chains from the
+            create's outcome (per-record sessions guarantee the create's fate is recorded
+            first). Servers must not validate "null ⇔ create" — that would reject this
+            legitimate update case.
+        changedFields:
+          type: object
+          minProperties: 1
+          additionalProperties: true
+          description: >
+            Only the fields the user actually changed (field-level dirty-tracking is
+            load-bearing — whole records would degrade device-wins into destructive
+            full-overwrite). For a create: the initial column values.
+
+    WritebackAccepted:
+      type: object
+      required: [accepted]
+      properties:
+        accepted:
+          type: array
+          description: >
+            Client change IDs now durably queued (one Service Bus message per (device,
+            record), SessionId = recordId). **Queued, not applied** — outbox entries stay
+            until each fate arrives as a `writeResult` on the sync cursor.
+          items:
+            type: string
+            format: uuid
+
+    ProvisioningResult:
+      type: object
+      properties:
+        tables:
+          type: array
+          items:
+            type: object
+            properties:
+              entityName: { type: string }
+              stepsRegistered:
+                type: integer
+                description: Of the seven messages (Create, Update, Delete, Grant/Modify/RevokeAccess, Assign).
+              stepsRemoved: { type: integer }
+              filteringAttributes:
+                type: array
+                items: { type: string }
+                description: Profile columns ∪ the view's filter-referenced columns (Update step).
+        securityConfigSteps:
+          type: array
+          description: >
+            Org-wide tier-1 registrations (DR-14) — registered once, not per profile table.
+          items:
+            type: object
+            properties:
+              entityName:
+                type: string
+                enum: [role, systemuser]
+              message:
+                type: string
+                const: Update
+              filteringAttributes:
+                type: array
+                items: { type: string }
+              registered:
+                type: boolean
+        cascadeShareMap:
+          type: array
+          description: >
+            In-profile parents whose relationships cascade shares into in-profile children —
+            refreshed from relationship metadata this run; consulted by DR-14's cascade-share
+            trigger. Parents outside the profile are absent by design (the DR-11 authoring
+            guideline; their cascades fall to the nightly backstop).
+          items:
+            type: object
+            properties:
+              parentEntity: { type: string }
+              childEntities:
+                type: array
+                items: { type: string }
+
+    WriteOutcomeRecord:
+      type: object
+      description: >
+        One `sync.WriteOutcome` row, admin view — includes the PII columns
+        (`errorDetail`, `conflictValues`) that never reach devices.
+      required: [deviceId, clientChangeId, recordId, entityName, status, seq, enqueuedUtc]
+      properties:
+        deviceId: { type: string, format: uuid }
+        clientChangeId: { type: string, format: uuid }
+        recordId: { type: string, format: uuid }
+        entityName: { type: string }
+        status:
+          type: string
+          enum: [applied, rejected, conflict]
+        newDvRowVersion:
+          type: [integer, 'null']
+          format: int64
+        dvErrorCode:
+          type: [string, 'null']
+          description: Raw code, or a reserved code from a DLQ resolution.
+        errorDetail:
+          type: [string, 'null']
+          description: Trimmed raw Dataverse message. PII — served only on this endpoint.
+        conflictValues:
+          type: [object, 'null']
+          additionalProperties: true
+          description: Server values overwritten by device-wins (412 capture). PII.
+        seq:
+          type: integer
+          format: int64
+        enqueuedUtc:
+          type: string
+          format: date-time
+        expiresUtc:
+          type: string
+          format: date-time
+          description: 65-day purge horizon.
+
+    DlqMessage:
+      type: object
+      properties:
+        sequenceNumber:
+          type: integer
+          format: int64
+        queue:
+          type: string
+          enum: [crm-events, writeback]
+        enqueuedUtc:
+          type: string
+          format: date-time
+        deadLetterReason:
+          type: string
+        deliveryCount:
+          type: integer
+        userId:
+          type: [string, 'null']
+          format: uuid
+          description: writeback only — the impersonation target.
+        deviceId:
+          type: [string, 'null']
+          format: uuid
+        clientChangeId:
+          type: [string, 'null']
+          format: uuid
+        recordId:
+          type: [string, 'null']
+          format: uuid
+        body:
+          type: object
+          additionalProperties: true
+          description: The raw message payload — the reproducible case. Contains PII; access audited.

@@ -1,0 +1,23 @@
+{
+  "MessageName": "GrantAccess",
+  "PrimaryEntityName": "account",
+  "PrimaryEntityId": "7c9d99f8-f576-f111-ab0e-000d3a340e58",
+  "OperationId": "1cf0c425-f676-f111-ab0e-000d3a340e58",
+  "InputParameters": [
+    { "key": "Target", "value": {
+      "__type": "EntityReference:...", "LogicalName": "account",
+      "Id": "7c9d99f8-f576-f111-ab0e-000d3a340e58" }},
+    { "key": "PrincipalAccess", "value": {
+      "__type": "PrincipalAccess:...",
+      "AccessMask": 786435,
+      "Principal": { "LogicalName": "systemuser",
+        "Id": "54df46e0-5ce4-ed11-a7c7-002248081c88" } }}
+  ],
+  "SharedVariables": [
+    { "key": "ChangedEntityTypes", "value": [
+      { "key": "principalobjectaccess", "value": "Update" },
+      { "key": "account", "value": "Update" } ] },
+    { "key": "POADistributionChanged", "value": 1 }
+  ],
+  "Stage": 40, "Mode": 1
+}

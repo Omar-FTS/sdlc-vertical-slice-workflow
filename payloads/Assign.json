@@ -1,0 +1,20 @@
+{
+  "MessageName": "Assign",
+  "PrimaryEntityName": "account",
+  "PrimaryEntityId": "7c9d99f8-f576-f111-ab0e-000d3a340e58",
+  "OperationId": "db0c59a5-f676-f111-ab0e-000d3a340e58",
+  "InputParameters": [
+    { "key": "Target", "value": {
+      "__type": "EntityReference:...", "LogicalName": "account",
+      "Id": "7c9d99f8-f576-f111-ab0e-000d3a340e58" }},
+    { "key": "Assignee", "value": {
+      "__type": "EntityReference:...", "LogicalName": "systemuser",
+      "Id": "f58f9bd7-7d73-ee11-9ae7-002248081db0" }}
+  ],
+  "PreEntityImages": [ { "key": "AsynchronousStepPrimaryName", "value": {
+    "LogicalName": "account", "Id": "7c9d99f8-f576-f111-ab0e-000d3a340e58",
+    "Attributes": [ { "key": "name", "value": "TEST SERVICE BUS ACCOUNT" } ] } } ],
+  "SharedVariables": [ { "key": "ChangedEntityTypes", "value": [
+    { "key": "account", "value": "Update" } ] } ],
+  "Stage": 40, "Mode": 1
+}
